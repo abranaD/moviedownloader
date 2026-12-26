@@ -836,16 +836,16 @@ impl Manager {
     /// Downloads every segment, keeping finished ones for resume, then joins them.
     async fn segments(&self, id: i64, m: &hls::Media, dir: &Path, live: &Live) -> Result<PathBuf> {
         std::fs::create_dir_all(dir)?;
-        let urls: Vec<&Url> = m.init.iter().chain(&m.segments).collect();
-        let file = |i: usize| dir.join(format!("{i:06}"));
-        let work = futures_util::stream::iter(urls.iter().enumerate())
+        let urls: Vec<Url> = m.init.iter().chain(&m.segments).cloned().collect();
+        let file = &|i: usize| dir.join(format!("{i:06}"));
+        let work = futures_util::stream::iter(urls.clone().into_iter().enumerate())
             .map(|(i, u)| async move {
                 let path = file(i);
                 if let Ok(meta) = std::fs::metadata(&path) {
                     live.downloaded.fetch_add(meta.len(), Relaxed);
                     return Ok::<_, anyhow::Error>(());
                 }
-                let data = self.retry(|| self.text(u, 256 << 20)).await?;
+                let data = self.retry(|| self.text(&u, 256 << 20)).await?;
                 self.limiter.take(data.len(), self.settings().rate_limit_kib * 1024).await;
                 let part = path.with_extension("part");
                 tokio::task::block_in_place(|| std::fs::write(&part, &data).and_then(|_| std::fs::rename(&part, &path)))

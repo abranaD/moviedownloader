@@ -9,7 +9,7 @@ use axum::extract::{Path as P, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -53,7 +53,7 @@ pub fn router(app: App) -> Router {
         .route("/status", get(status))
         .route("/settings", get(get_settings).post(set_settings))
         .route("/sources", post(add_source))
-        .route("/sources/{host}", delete(remove_source))
+        .route("/sources/{host}", get(check_source).delete(remove_source))
         .route("/inspect", post(inspect))
         .route("/downloads", get(list).post(add))
         .route("/downloads/{id}/{action}", post(act))
@@ -181,6 +181,12 @@ async fn add_source(State(app): State<App>, Json(n): Json<NewSource>) -> Res {
     Ok(Json(public_settings(&s)))
 }
 
+/// Tells the extension what to offer on a site.
+async fn check_source(State(app): State<App>, P(host): P<String>) -> Json<Value> {
+    let trusted = policy::is_trusted(&host, &app.mgr.settings().trusted_hosts);
+    Json(json!({"blocked": policy::is_blocked(&host), "authorized": trusted}))
+}
+
 async fn remove_source(State(app): State<App>, P(host): P<String>) -> Res {
     let s = app.mgr.update_settings(|s| {
         s.trusted_hosts.retain(|h| *h != host);
@@ -248,10 +254,11 @@ async fn discover(State(app): State<App>) -> Json<Value> {
     };
     if !s.tmdb_key.is_empty() {
         let t = Tmdb { cx: app.cx(), key: &s.tmdb_key };
+        let region = [("region", s.region.clone())];
         let gems = [("vote_average.gte", "7.3".to_owned()), ("vote_count.gte", "100".into()), ("vote_count.lte", "1200".into())];
         let (a, b, c, d) = tokio::join!(
             t.list("/trending/movie/week", &[]),
-            t.list("/movie/now_playing", &[("region", s.region.clone())]),
+            t.list("/movie/now_playing", &region),
             t.list("/movie/top_rated", &[]),
             t.list("/discover/movie", &gems),
         );
