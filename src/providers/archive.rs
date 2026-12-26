@@ -5,8 +5,24 @@ use crate::media;
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 
 /// Curated film collections. Searching everything would surface unvetted uploads.
-const COLLECTIONS: &str = "collection:(feature_films OR silent_films OR prelinger OR short_films OR animationandcartoons OR film_noir OR scifi_horror OR comedy_films)";
-const PATH: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'#').add(b'%').add(b'<').add(b'>').add(b'?').add(b'`').add(b'{').add(b'}').add(b'[').add(b']').add(b'\\').add(b'^').add(b'|');
+const COLLECTIONS: &str =
+    "collection:(feature_films OR silent_films OR prelinger OR short_films OR animationandcartoons OR film_noir OR scifi_horror OR comedy_films)";
+const PATH: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'[')
+    .add(b']')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'|');
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 200 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && !id.starts_with('.')
@@ -37,8 +53,17 @@ pub async fn search(cx: &Ctx<'_>, q: Query<'_>, rows: u32) -> Result<Vec<Item>> 
         s += &format!(" AND year:[{} TO {}]", q.from.unwrap_or(1870), q.to.unwrap_or(2100));
     }
     let r = cx.client.get(format!("{}/advancedsearch.php", cx.bases.archive)).query(&[
-        ("q", s.as_str()), ("rows", &rows.to_string()), ("page", "1"), ("output", "json"), ("sort[]", "downloads desc"),
-        ("fl[]", "identifier"), ("fl[]", "title"), ("fl[]", "year"), ("fl[]", "description"), ("fl[]", "subject"), ("fl[]", "language"),
+        ("q", s.as_str()),
+        ("rows", &rows.to_string()),
+        ("page", "1"),
+        ("output", "json"),
+        ("sort[]", "downloads desc"),
+        ("fl[]", "identifier"),
+        ("fl[]", "title"),
+        ("fl[]", "year"),
+        ("fl[]", "description"),
+        ("fl[]", "subject"),
+        ("fl[]", "language"),
     ]);
     let v = get_json("Internet Archive", r).await?;
     Ok(v["response"]["docs"].as_array().into_iter().flatten().filter_map(|d| item(cx, d, d["identifier"].as_str()?)).collect())
@@ -51,7 +76,8 @@ fn item(cx: &Ctx, d: &Value, id: &str) -> Option<Item> {
     let first = |k: &str| strings(&d[k]).into_iter().next();
     let raw = first("title").unwrap_or_else(|| id.to_owned());
     let year = first("year").or_else(|| first("date")).and_then(|y| y.get(..4).and_then(|y| y.parse().ok()));
-    let mut genres: Vec<String> = strings(&d["subject"]).iter().flat_map(|s| s.split([';', ','])).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+    let mut genres: Vec<String> =
+        strings(&d["subject"]).iter().flat_map(|s| s.split([';', ','])).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
     genres.truncate(6);
     Some(Item {
         provider: "archive".into(),
@@ -74,7 +100,11 @@ fn language_of(name: &str) -> String {
     let stem = name.rsplit_once('.').map_or(name, |x| x.0);
     let tag = stem.rsplit(['.', '_', '-']).next().unwrap_or("").to_ascii_lowercase();
     let ok = tag.len() < stem.len() && (2..=3).contains(&tag.len()) && tag.bytes().all(|b| b.is_ascii_lowercase()) && tag != "asr";
-    if ok { tag } else { "und".into() }
+    if ok {
+        tag
+    } else {
+        "und".into()
+    }
 }
 
 pub async fn detail(cx: &Ctx<'_>, id: &str) -> Result<Detail> {

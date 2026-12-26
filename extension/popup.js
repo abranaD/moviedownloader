@@ -8,9 +8,9 @@ const langs = new Intl.DisplayNames(["en"], { type: "language" });
 const lang = (c) => { try { return c && c !== "und" ? langs.of(c) : "Unknown language"; } catch { return c; } };
 const size = (n) => n == null ? "unknown size" : n >= 1e9 ? (n / 1e9).toFixed(1) + " GB" : (n / 1e6).toFixed(0) + " MB";
 
-$("dash").onclick = () => dashboard("home");
+$("dash").onclick = busy(() => dashboard("home"));
 $("opts").onclick = () => chrome.runtime.openOptionsPage();
-$("find").onsubmit = (e) => { e.preventDefault(); dashboard("ask/" + encodeURIComponent("Where can I watch " + $("q").value)); };
+$("find").onsubmit = busy(() => dashboard("ask/" + encodeURIComponent("Where can I watch " + $("q").value)));
 
 const wanted = Number(new URLSearchParams(location.search).get("tab"));
 const tab = wanted ? await chrome.tabs.get(wanted) : (await chrome.tabs.query({ active: true, currentWindow: true }))[0];

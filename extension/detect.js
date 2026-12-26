@@ -4,11 +4,12 @@
   const FILE = /\.(mp4|m4v|mkv|webm|mov|avi|mpe?g|ogv|m3u8)$/i;
   const found = new Map(), subtitles = [];
   let playerOnly = false;
+  const decode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
   const add = (raw, label) => {
     let u;
     try { u = new URL(raw, document.baseURI); } catch { return; }
     if (!/^https?:$/.test(u.protocol)) return;
-    if (!found.has(u.href)) found.set(u.href, { url: u.href, label: (label || "").trim().slice(0, 120) || decodeURIComponent(u.pathname.split("/").pop()) });
+    if (!found.has(u.href)) found.set(u.href, { url: u.href, label: (label || "").trim().slice(0, 120) || decode(u.pathname.split("/").pop()) });
   };
   for (const v of document.querySelectorAll("video")) {
     const sources = [v.currentSrc || v.src, ...[...v.querySelectorAll("source")].map((s) => s.src)].filter(Boolean);

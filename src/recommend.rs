@@ -3,7 +3,11 @@
 //! The assistant is a rule-based reader, not a language model: it turns a question
 //! into catalog queries and says which ones it ran, so it cannot invent titles or links.
 
-use crate::providers::{archive, tmdb::{self, Tmdb}, Bases, Ctx, Item};
+use crate::providers::{
+    archive,
+    tmdb::{self, Tmdb},
+    Bases, Ctx, Item,
+};
 use anyhow::Result;
 use regex::Regex;
 use reqwest::Client;
@@ -47,16 +51,45 @@ pub struct Intent {
 }
 
 const LANGS: &[(&str, &str)] = &[
-    ("english", "en"), ("hindi", "hi"), ("nepali", "ne"), ("korean", "ko"), ("japanese", "ja"), ("french", "fr"), ("spanish", "es"),
-    ("german", "de"), ("italian", "it"), ("tamil", "ta"), ("telugu", "te"), ("malayalam", "ml"), ("bengali", "bn"), ("chinese", "zh"),
+    ("english", "en"),
+    ("hindi", "hi"),
+    ("nepali", "ne"),
+    ("korean", "ko"),
+    ("japanese", "ja"),
+    ("french", "fr"),
+    ("spanish", "es"),
+    ("german", "de"),
+    ("italian", "it"),
+    ("tamil", "ta"),
+    ("telugu", "te"),
+    ("malayalam", "ml"),
+    ("bengali", "bn"),
+    ("chinese", "zh"),
 ];
 
 /// Moods and loose wording, mapped to TMDB genre ids.
 const MOODS: &[(&str, &[u32])] = &[
-    ("mind-bending", &[878, 53]), ("mind bending", &[878, 53]), ("sci-fi", &[878]), ("science-fiction", &[878]), ("scifi", &[878]),
-    ("funny", &[35]), ("laugh", &[35]), ("feel-good", &[35, 10751]), ("feel good", &[35, 10751]), ("scary", &[27]), ("spooky", &[27]),
-    ("romantic", &[10749]), ("sad", &[18]), ("emotional", &[18]), ("tense", &[53]), ("suspense", &[53]), ("animated", &[16]),
-    ("kids", &[10751]), ("epic", &[12, 28]), ("historical", &[36]), ("detective", &[9648, 80]),
+    ("mind-bending", &[878, 53]),
+    ("mind bending", &[878, 53]),
+    ("sci-fi", &[878]),
+    ("science-fiction", &[878]),
+    ("scifi", &[878]),
+    ("funny", &[35]),
+    ("laugh", &[35]),
+    ("feel-good", &[35, 10751]),
+    ("feel good", &[35, 10751]),
+    ("scary", &[27]),
+    ("spooky", &[27]),
+    ("romantic", &[10749]),
+    ("sad", &[18]),
+    ("emotional", &[18]),
+    ("tense", &[53]),
+    ("suspense", &[53]),
+    ("animated", &[16]),
+    ("kids", &[10751]),
+    ("epic", &[12, 28]),
+    ("historical", &[36]),
+    ("detective", &[9648, 80]),
 ];
 
 pub fn understand(q: &str) -> Intent {
@@ -131,7 +164,13 @@ impl<'a> Recommender<'a> {
         let known: HashSet<String> = saved.iter().map(|s| s.key()).collect();
         let mut taste: HashMap<String, f64> = HashMap::new();
         for s in saved {
-            let w = if s.favorite { 3.0 } else if s.watched { 1.5 } else { 1.0 };
+            let w = if s.favorite {
+                3.0
+            } else if s.watched {
+                1.5
+            } else {
+                1.0
+            };
             for g in &s.item.genres {
                 *taste.entry(g.to_lowercase()).or_default() += w;
             }

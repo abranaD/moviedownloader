@@ -42,6 +42,13 @@ impl Default for Settings {
     }
 }
 
+/// 192 random bits, for tokens and login codes.
+pub fn random_hex() -> Result<String> {
+    let mut b = [0u8; 24];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no secure randomness: {e}"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
         if let Some(dir) = path.parent() {
@@ -82,9 +89,7 @@ impl Db {
         if let Some(t) = self.get("token")? {
             return Ok(t);
         }
-        let mut b = [0u8; 24];
-        getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no secure randomness: {e}"))?;
-        let t: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        let t = random_hex()?;
         self.set("token", &t)?;
         Ok(t)
     }
@@ -113,10 +118,7 @@ impl Db {
     }
 
     pub fn put_saved<T: Serialize>(&self, key: &str, v: &T) -> Result<()> {
-        self.c().execute(
-            "INSERT OR REPLACE INTO saved(key,data,updated) VALUES(?1,?2,?3)",
-            params![key, serde_json::to_string(v)?, crate::now()],
-        )?;
+        self.c().execute("INSERT OR REPLACE INTO saved(key,data,updated) VALUES(?1,?2,?3)", params![key, serde_json::to_string(v)?, crate::now()])?;
         Ok(())
     }
 

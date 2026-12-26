@@ -29,9 +29,7 @@ fn stamp(t: i64, sep: char) -> String {
 
 /// Decodes UTF-8 (with or without BOM), UTF-16, or falls back to Latin-1.
 pub fn decode(b: &[u8]) -> String {
-    let wide = |b: &[u8], f: fn([u8; 2]) -> u16| {
-        String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| f(*c)).collect::<Vec<_>>())
-    };
+    let wide = |b: &[u8], f: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| f(*c)).collect::<Vec<_>>());
     match b {
         [0xff, 0xfe, rest @ ..] => wide(rest, u16::from_le_bytes),
         [0xfe, 0xff, rest @ ..] => wide(rest, u16::from_be_bytes),

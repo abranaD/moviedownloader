@@ -4,7 +4,13 @@ use axum::extract::{Path as P, RawQuery, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{body::Body, routing::get, Json, Router};
-use cinevault::{api, db::Db, download::{Job, Manager, Status}, media, providers::Bases};
+use cinevault::{
+    api,
+    db::Db,
+    download::{Job, Manager, Status},
+    media,
+    providers::Bases,
+};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::path::Path;
@@ -79,6 +85,10 @@ async fn env() -> Env {
         .route("/html.mp4", get(|| async { ([("content-type", "text/html")], "<html>") }))
         .route("/exe.mp4", get(|| async { ([("content-type", "video/mp4")], b"MZ\x90 not a film".to_vec()) }))
         .route("/evil.mp4", get(|| async { (StatusCode::FOUND, [("location", "https://fmovies.to/a.mp4")]) }))
+        .route("/bounce.mp4", get(|State(m): State<Arc<Mock>>, r: Request| async move {
+            // Behaves for the first request, then redirects to a blocked address.
+            if m.requests.fetch_add(1, SeqCst) == 0 { ranged(&m, &r, &big(), false) } else { (StatusCode::FOUND, [("location", format!("http://user:x@{}/inner.mkv", r.headers()["host"].to_str().unwrap()))]).into_response() }
+        }))
         .route("/advancedsearch.php", get(|State(m): State<Arc<Mock>>, RawQuery(q): RawQuery| async move {
             m.queries.lock().unwrap().push(q.unwrap_or_default());
             Json(json!({"response": {"docs": [
@@ -107,7 +117,7 @@ async fn env() -> Env {
     tokio::spawn(async move { axum::serve(l, srv).await.unwrap() });
     let mgr = manager(dir.path());
     let bases = Bases { archive: b.clone(), commons: b.clone(), tmdb: format!("{b}/tmdb"), opensubtitles: format!("{b}/os") };
-    let app = api::router(api::App { mgr: mgr.clone(), bases, token: "secret".into() });
+    let app = api::router(api::App { mgr: mgr.clone(), bases, token: "secret".into(), logins: Default::default() });
     Env { dir, base, mock, mgr, app }
 }
 
@@ -117,15 +127,22 @@ fn manager(dir: &Path) -> Arc<Manager> {
         s.download_dir = dir.join("lib");
         s.trusted_hosts = vec!["127.0.0.1".into()];
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     tokio::spawn(m.clone().run());
     m
 }
 
 impl Env {
     async fn call(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
-        let r = axum::http::Request::builder().method(method).uri(format!("/api{path}")).header("host", "127.0.0.1:7878")
-            .header("authorization", "Bearer secret").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        let r = axum::http::Request::builder()
+            .method(method)
+            .uri(format!("/api{path}"))
+            .header("host", "127.0.0.1:7878")
+            .header("authorization", "Bearer secret")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
         let r = self.app.clone().oneshot(r).await.unwrap();
         let s = r.status().as_u16();
         let b = axum::body::to_bytes(r.into_body(), 1 << 24).await.unwrap();
@@ -177,7 +194,12 @@ async fn survives_a_flaky_server_and_verifies() {
 #[tokio::test(flavor = "multi_thread")]
 async fn resumes_after_pause_and_restart() {
     let e = env().await;
-    e.mgr.update_settings(|s| { s.rate_limit_kib = 8000; Ok(()) }).unwrap();
+    e.mgr
+        .update_settings(|s| {
+            s.rate_limit_kib = 8000;
+            Ok(())
+        })
+        .unwrap();
     let id = e.add(json!({"url": format!("{}/good/a.mp4", e.base)})).await;
     let t = Instant::now();
     while e.mgr.views()[0].job.downloaded < 6_000_000 {
@@ -194,7 +216,11 @@ async fn resumes_after_pause_and_restart() {
     assert_eq!(part.pieces.iter().sum::<u64>(), part.downloaded);
 
     let m = manager(e.dir.path());
-    m.update_settings(|s| { s.rate_limit_kib = 0; Ok(()) }).unwrap();
+    m.update_settings(|s| {
+        s.rate_limit_kib = 0;
+        Ok(())
+    })
+    .unwrap();
     e.mock.sent.store(0, SeqCst);
     m.resume(id).unwrap();
     let j = until(&m, id, over).await;
@@ -206,7 +232,12 @@ async fn resumes_after_pause_and_restart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_deletes_partial_data() {
     let e = env().await;
-    e.mgr.update_settings(|s| { s.rate_limit_kib = 500; Ok(()) }).unwrap();
+    e.mgr
+        .update_settings(|s| {
+            s.rate_limit_kib = 500;
+            Ok(())
+        })
+        .unwrap();
     let id = e.add(json!({"url": format!("{}/good/a.mp4", e.base)})).await;
     until(&e.mgr, id, |j| j.total.is_some()).await;
     let tmp = e.dir.path().join("lib/.cinevault").join(id.to_string());
@@ -223,13 +254,24 @@ async fn handles_servers_without_ranges_and_bad_files() {
     let id = e.add(json!({"url": format!("{}/plain/x.mp4", e.base)})).await;
     let j = until(&e.mgr, id, over).await;
     assert!(std::fs::read(j.path.unwrap()).unwrap() == big()[..3_000_000]);
-    let cases = [("/html.mp4", "", "web page"), ("/exe.mp4", "", "program"), ("/good/z.mp4", "00", "checksum"), ("/missing.mp4", "", "no longer available"), ("/evil.mp4", "", "redirects")];
+    let cases = [
+        ("/html.mp4", "", "web page"),
+        ("/exe.mp4", "", "program"),
+        ("/good/z.mp4", "00", "checksum"),
+        ("/missing.mp4", "", "no longer available"),
+        ("/evil.mp4", "", "redirects"),
+    ];
     for (path, sum, want) in cases {
         let mut b = json!({"url": format!("{}{path}", e.base)});
         if !sum.is_empty() {
             b["sha1"] = sum.into();
         }
-        e.mgr.update_settings(|s| { s.max_retries = 1; Ok(()) }).unwrap();
+        e.mgr
+            .update_settings(|s| {
+                s.max_retries = 1;
+                Ok(())
+            })
+            .unwrap();
         let id = e.add(b).await;
         let j = until(&e.mgr, id, over).await;
         assert!(j.status == Status::Failed && j.error.as_ref().unwrap().contains(want), "{path}: {:?}", j.error);
@@ -251,9 +293,43 @@ async fn selects_dual_audio_and_manages_subtitles() {
     let e = env().await;
     let (srt, out) = (e.srv().join("s.srt"), e.srv().join("Dual.2020.mkv"));
     std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:01,500\nHello\n").unwrap();
-    ff(&["-f", "lavfi", "-i", "testsrc=s=1280x720:d=2", "-f", "lavfi", "-i", "sine=440:d=2", "-f", "lavfi", "-i", "sine=880:d=2", "-i", srt.to_str().unwrap(),
-        "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-c:v", "mpeg4", "-c:a", "aac", "-c:s", "srt",
-        "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=hin", "-metadata:s:s:0", "language=eng", out.to_str().unwrap()]);
+    ff(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=s=1280x720:d=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=440:d=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=880:d=2",
+        "-i",
+        srt.to_str().unwrap(),
+        "-map",
+        "0",
+        "-map",
+        "1",
+        "-map",
+        "2",
+        "-map",
+        "3",
+        "-c:v",
+        "mpeg4",
+        "-c:a",
+        "aac",
+        "-c:s",
+        "srt",
+        "-metadata:s:a:0",
+        "language=eng",
+        "-metadata:s:a:1",
+        "language=hin",
+        "-metadata:s:s:0",
+        "language=eng",
+        out.to_str().unwrap(),
+    ]);
     let url = format!("{}/Dual.2020.mkv", e.base);
     let (s, info) = e.call("POST", "/inspect", json!({"url": url})).await;
     assert_eq!(s, 200, "{info}");
@@ -288,10 +364,40 @@ async fn downloads_streams_with_quality_and_audio() {
     let e = env().await;
     let d = e.srv();
     for (n, size) in [("lo", "640x360"), ("hi", "1920x1080")] {
-        ff(&["-f", "lavfi", "-i", &format!("testsrc=s={size}:d=4:r=10"), "-c:v", "libx264", "-g", "10", "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod", d.join(format!("{n}.m3u8")).to_str().unwrap()]);
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc=s={size}:d=4:r=10"),
+            "-c:v",
+            "libx264",
+            "-g",
+            "10",
+            "-f",
+            "hls",
+            "-hls_time",
+            "1",
+            "-hls_playlist_type",
+            "vod",
+            d.join(format!("{n}.m3u8")).to_str().unwrap(),
+        ]);
     }
     for (n, f) in [("en", 440), ("hin", 880)] {
-        ff(&["-f", "lavfi", "-i", &format!("sine={f}:d=4"), "-c:a", "aac", "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod", d.join(format!("{n}.m3u8")).to_str().unwrap()]);
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine={f}:d=4"),
+            "-c:a",
+            "aac",
+            "-f",
+            "hls",
+            "-hls_time",
+            "1",
+            "-hls_playlist_type",
+            "vod",
+            d.join(format!("{n}.m3u8")).to_str().unwrap(),
+        ]);
     }
     std::fs::write(d.join("film.m3u8"), "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",URI=\"en.m3u8\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Hindi\",LANGUAGE=\"hi\",URI=\"hin.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=640x360,AUDIO=\"a\"\nlo.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1920x1080,AUDIO=\"a\"\nhi.m3u8\n").unwrap();
     std::fs::write(d.join("locked.m3u8"), "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\"\n#EXTINF:1,\nlo0.ts\n#EXT-X-ENDLIST\n").unwrap();
@@ -344,6 +450,51 @@ async fn api_is_guarded() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn login_codes_work_once() {
+    let e = env().await;
+    let code = e.call("POST", "/code", json!({})).await.1["code"].clone();
+    let login = |c: Value| {
+        let r = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/login")
+            .header("host", "localhost:1")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"code": c}).to_string()))
+            .unwrap();
+        let app = e.app.clone();
+        async move { app.oneshot(r).await.unwrap().status().as_u16() }
+    };
+    assert_eq!(login(json!("guess")).await, 401);
+    assert_eq!(login(code.clone()).await, 200);
+    assert_eq!(login(code).await, 401);
+    let r = axum::http::Request::builder().method("POST").uri("/api/code").header("host", "localhost:1").body(Body::empty()).unwrap();
+    assert_eq!(e.app.clone().oneshot(r).await.unwrap().status(), 401);
+}
+
+/// ffprobe must not be led past the source policy by a redirect.
+#[tokio::test(flavor = "multi_thread")]
+async fn probing_obeys_the_source_policy() {
+    let e = env().await;
+    ff(&["-f", "lavfi", "-i", "testsrc=d=1", "-c:v", "mpeg4", e.srv().join("inner.mkv").to_str().unwrap()]);
+    let (s, v) = e.call("POST", "/inspect", json!({"url": format!("{}/bounce.mp4", e.base)})).await;
+    assert!(s == 200 && v["media"].is_null() && v["note"].is_string(), "{v}");
+    assert!(e.mock.requests.load(SeqCst) >= 2, "ffprobe did ask for the file");
+}
+
+/// A stream segment that is really a playlist must not make FFmpeg read local files.
+#[tokio::test(flavor = "multi_thread")]
+async fn segments_cannot_include_local_files() {
+    let e = env().await;
+    let secret = e.dir.path().join("secret.ts");
+    ff(&["-f", "lavfi", "-i", "testsrc=d=1", "-c:v", "mpeg4", secret.to_str().unwrap()]);
+    std::fs::write(e.srv().join("0.ts"), format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n{}\n#EXT-X-ENDLIST\n", secret.display())).unwrap();
+    std::fs::write(e.srv().join("trap.m3u8"), "#EXTM3U\n#EXTINF:1,\n0.ts\n#EXT-X-ENDLIST\n").unwrap();
+    let id = e.add(json!({"url": format!("{}/trap.m3u8", e.base)})).await;
+    let j = until(&e.mgr, id, over).await;
+    assert!(j.status == Status::Failed && j.path.is_none(), "{:?}", j.path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn searches_compares_and_recommends() {
     let e = env().await;
     let (_, r) = e.call("GET", "/search?q=night)%20OR%20collection:(x", Value::Null).await;
@@ -370,13 +521,40 @@ async fn searches_compares_and_recommends() {
 }
 
 /// Serves the dashboard on port 7979 with sample catalogs, for working on the UI:
-/// `cargo test --test engine demo -- --ignored`, then open http://127.0.0.1:7979/#token=secret
+/// `cargo test --test engine demo -- --ignored`, then open http://127.0.0.1:7979 and enter the token "secret"
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn demo_server() {
     let e = env().await;
-    ff(&["-f", "lavfi", "-i", "testsrc=s=1920x1080:d=2", "-f", "lavfi", "-i", "sine=440:d=2", "-f", "lavfi", "-i", "sine=880:d=2", "-map", "0", "-map", "1", "-map", "2",
-        "-c:v", "mpeg4", "-c:a", "aac", "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=hin", e.srv().join("Dual.2020.mkv").to_str().unwrap()]);
+    ff(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=s=1920x1080:d=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=440:d=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=880:d=2",
+        "-map",
+        "0",
+        "-map",
+        "1",
+        "-map",
+        "2",
+        "-c:v",
+        "mpeg4",
+        "-c:a",
+        "aac",
+        "-metadata:s:a:0",
+        "language=eng",
+        "-metadata:s:a:1",
+        "language=hin",
+        e.srv().join("Dual.2020.mkv").to_str().unwrap(),
+    ]);
     std::fs::write(e.srv().join("page.html"), "<title>Watch Dual (2020) online free | Example</title><a href='/Dual.2020.mkv'>Dual 1080p</a><video><track src='/sub.srt' srclang='hi' label='Hindi'></video>").unwrap();
     println!("media {}", e.base);
     let l = tokio::net::TcpListener::bind("127.0.0.1:7979").await.unwrap();

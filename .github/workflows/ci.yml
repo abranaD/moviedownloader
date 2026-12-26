@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1" # New security advisories, every Monday.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Check JavaScript syntax
+        run: for f in ui/*.js extension/*.js; do node --input-type=module --check < "$f"; done
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit --deny warnings
+      - run: npm audit
+        working-directory: tests/browser
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, ffmpeg: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg }
+          - { os: windows-latest, ffmpeg: choco install ffmpeg -y --no-progress }
+          - { os: macos-latest, ffmpeg: brew install --quiet ffmpeg }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Install FFmpeg
+        run: ${{ matrix.ffmpeg }}
+      - run: cargo test --locked
+
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+      - run: npm ci && npx playwright install --with-deps chromium
+        working-directory: tests/browser
+      - run: npm test
+        working-directory: tests/browser
+
+  # Builds the app people download, starts it, and checks that it answers.
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: linux-x64, bin: cinevault }
+          - { os: windows-latest, name: windows-x64, bin: cinevault.exe }
+          - { os: macos-latest, name: macos-arm64, bin: cinevault }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run: { shell: bash }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - run: cargo build --release --locked
+      - name: Start the app and check it
+        run: |
+          target/release/${{ matrix.bin }} --no-open --port 7911 --data-dir smoke > smoke.log 2>&1 &
+          pid=$!
+          curl -sS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:7911/ | grep -q "<title>CineVault"
+          token=$(sed -n 's/.*Access token: *//p' smoke.log | tr -d '\r')
+          curl -fsS -H "Authorization: Bearer $token" http://127.0.0.1:7911/api/status
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7911/api/status)" = 401
+          kill $pid
+      - name: Collect files
+        run: |
+          mkdir -p dist/CineVault
+          cp -r target/release/${{ matrix.bin }} extension README.md dist/CineVault/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cinevault-${{ matrix.name }}
+          path: dist
+          if-no-files-found: error
+
+  # Pushing a tag such as v0.1.0 publishes a release once everything above passes.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, audit, test, browser, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { path: in }
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir out
+          chmod +x in/*/CineVault/cinevault
+          for d in in/*; do (cd "$d" && zip -qr "$OLDPWD/out/$(basename "$d").zip" CineVault); done
+          (cd out && sha256sum *.zip > SHA256SUMS.txt)
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --title "CineVault $TAG" --generate-notes

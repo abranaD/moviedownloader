@@ -13,8 +13,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 #[derive(Clone)]
@@ -22,7 +24,29 @@ pub struct App {
     pub mgr: Arc<Manager>,
     pub bases: Bases,
     pub token: Arc<str>,
+    pub logins: Logins,
 }
+
+/// Single-use codes that open the dashboard. Unlike the token, a code that ends up in
+/// a process list or browser history is worthless once used, or after two minutes.
+#[derive(Clone, Default)]
+pub struct Logins(Arc<Mutex<HashMap<String, Instant>>>);
+
+impl Logins {
+    pub fn issue(&self) -> anyhow::Result<String> {
+        let code = crate::db::random_hex()?;
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, t| t.elapsed() < LOGIN_TTL);
+        m.insert(code.clone(), Instant::now());
+        Ok(code)
+    }
+
+    fn redeem(&self, code: &str) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(code).is_some_and(|t| t.elapsed() < LOGIN_TTL)
+    }
+}
+
+const LOGIN_TTL: Duration = Duration::from_secs(120);
 
 pub struct Error(StatusCode, Value);
 
@@ -66,7 +90,10 @@ pub fn router(app: App) -> Router {
         .route("/saved", get(saved).post(save))
         .route("/subtitles/search", get(sub_search))
         .route("/subtitles/{id}", get(sub_list).post(sub_edit))
+        .route("/code", post(code))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
+        // Added after the token check: this is how the dashboard gets the token.
+        .route("/login", post(login))
         .with_state(app);
     let page = |ctype: &'static str, body: &'static str| get(move || async move { ([(header::CONTENT_TYPE, ctype)], body) });
     Router::new()
@@ -102,7 +129,8 @@ async fn auth(State(app): State<App>, req: Request, next: Next) -> Response {
     let want = app.token.as_bytes();
     let same = given.len() == want.len() && given.iter().zip(want).fold(0, |a, (x, y)| a | (x ^ y)) == 0;
     if !same {
-        return Error(StatusCode::UNAUTHORIZED, json!({"error": "Not connected. Open CineVault from the desktop app, or paste the access token"})).into_response();
+        return Error(StatusCode::UNAUTHORIZED, json!({"error": "Not connected. Open CineVault from the desktop app, or paste the access token"}))
+            .into_response();
     }
     next.run(req).await
 }
@@ -111,6 +139,22 @@ impl App {
     fn cx(&self) -> Ctx<'_> {
         Ctx { client: &self.mgr.client, bases: &self.bases }
     }
+}
+
+async fn code(State(app): State<App>) -> Res {
+    Ok(Json(json!({"code": app.logins.issue()?})))
+}
+
+#[derive(Deserialize)]
+struct Login {
+    code: String,
+}
+
+async fn login(State(app): State<App>, Json(l): Json<Login>) -> Res {
+    if !app.logins.redeem(&l.code) {
+        return Err(Error(StatusCode::UNAUTHORIZED, json!({"error": "This link was already used or has expired"})));
+    }
+    Ok(Json(json!({"token": &*app.token})))
 }
 
 async fn status(State(app): State<App>) -> Json<Value> {
@@ -213,9 +257,7 @@ async fn add(State(app): State<App>, Json(n): Json<NewDownload>) -> Res {
     match app.mgr.add(n) {
         Ok(id) => Ok(Json(json!({"id": id}))),
         Err(AddError::Rejected(e)) => Err(e.into()),
-        Err(AddError::Duplicate(id)) => {
-            Err(Error(StatusCode::CONFLICT, json!({"error": "This is already in your downloads", "duplicate": id})))
-        }
+        Err(AddError::Duplicate(id)) => Err(Error(StatusCode::CONFLICT, json!({"error": "This is already in your downloads", "duplicate": id}))),
     }
 }
 
@@ -235,7 +277,11 @@ async fn act(State(app): State<App>, P((id, action)): P<(i64, String)>) -> Res {
 
 fn finished(app: &App, id: i64) -> Result<PathBuf, Error> {
     let path = app.mgr.job(id).and_then(|j| j.path).ok_or_else(|| bad("This download is not finished"))?;
-    if path.exists() { Ok(path) } else { Err(bad("The file was moved or deleted")) }
+    if path.exists() {
+        Ok(path)
+    } else {
+        Err(bad("The file was moved or deleted"))
+    }
 }
 
 async fn file(State(app): State<App>, P(id): P<i64>, req: Request) -> Result<Response, Error> {
@@ -288,7 +334,13 @@ async fn search(State(app): State<App>, Query(q): Query<Q>) -> Res {
     let (s, cx) = (app.mgr.settings(), app.cx());
     let t = Tmdb { cx: app.cx(), key: &s.tmdb_key };
     let (a, b, c) = tokio::join!(
-        async { if s.tmdb_key.is_empty() { None } else { Some(t.search(q).await) } },
+        async {
+            if s.tmdb_key.is_empty() {
+                None
+            } else {
+                Some(t.search(q).await)
+            }
+        },
         archive::search(&cx, archive::Query { title: q, ..Default::default() }, 24),
         commons::search(&cx, q, 12),
     );
@@ -401,7 +453,8 @@ enum SubEdit {
 async fn sub_edit(State(app): State<App>, P(id): P<i64>, Json(e): Json<SubEdit>) -> Res {
     let video = finished(&app, id)?;
     // Only names from the listing are accepted, so a request cannot reach other files.
-    let find = |name: &str| sidecars(&video).into_iter().find(|n| n == name).map(|n| video.with_file_name(n)).ok_or_else(|| bad("That subtitle file does not exist"));
+    let find =
+        |name: &str| sidecars(&video).into_iter().find(|n| n == name).map(|n| video.with_file_name(n)).ok_or_else(|| bad("That subtitle file does not exist"));
     match e {
         SubEdit::Shift { file, ms } => {
             let path = find(&file)?;

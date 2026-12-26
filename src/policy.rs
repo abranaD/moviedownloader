@@ -14,13 +14,7 @@ use std::time::Duration;
 use url::{Host, Url};
 
 /// Hosts (and their subdomains) that publish open or public-domain media.
-pub const BUILTIN_HOSTS: &[&str] = &[
-    "archive.org",
-    "wikimedia.org",
-    "blender.org",
-    "nasa.gov",
-    "loc.gov",
-];
+pub const BUILTIN_HOSTS: &[&str] = &["archive.org", "wikimedia.org", "blender.org", "nasa.gov", "loc.gov"];
 
 /// Name fragments of sites that distribute films without permission. They change
 /// TLD constantly, so the registrable name is matched rather than the domain.
@@ -33,8 +27,7 @@ fn within(host: &str, domain: &str) -> bool {
 
 pub fn is_blocked(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    BLOCKED_HOSTS.iter().any(|d| within(&host, d))
-        || host.split('.').any(|label| BLOCKED_NAMES.iter().any(|n| label.contains(n)))
+    BLOCKED_HOSTS.iter().any(|d| within(&host, d)) || host.split('.').any(|label| BLOCKED_NAMES.iter().any(|n| label.contains(n)))
 }
 
 pub fn is_private(ip: IpAddr) -> bool {
@@ -48,16 +41,24 @@ pub fn is_private(ip: IpAddr) -> bool {
                 || v.is_multicast()
                 || o[0] == 0
                 || (o[0] == 100 && (64..128).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && matches!(o[1], 18 | 19))
+                || o[0] >= 240
         }
         IpAddr::V6(v) => {
             if let Some(v4) = v.to_ipv4() {
                 return is_private(IpAddr::V4(v4));
             }
-            v.is_loopback()
-                || v.is_unspecified()
-                || v.is_multicast()
-                || v.is_unique_local()
-                || v.is_unicast_link_local()
+            // NAT64 and 6to4 addresses carry an IPv4 address inside them.
+            let s = v.segments();
+            let inner = match s {
+                [0x64, 0xff9b, 0, 0, 0, 0, a, b] | [0x2002, a, b, ..] => Some(((a as u32) << 16 | b as u32).into()),
+                _ => None,
+            };
+            if inner.is_some_and(|v4| is_private(IpAddr::V4(v4))) {
+                return true;
+            }
+            v.is_loopback() || v.is_unspecified() || v.is_multicast() || v.is_unique_local() || v.is_unicast_link_local()
         }
     }
 }
@@ -131,10 +132,7 @@ impl Resolve for PublicOnly {
     fn resolve(&self, name: Name) -> Resolving {
         let allow = self.allow_private;
         Box::pin(async move {
-            let found: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
-                .await?
-                .filter(|a| allow || !is_private(a.ip()))
-                .collect();
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0)).await?.filter(|a| allow || !is_private(a.ip())).collect();
             if found.is_empty() {
                 return Err(format!("{} has no public address", name.as_str()).into());
             }
@@ -194,8 +192,18 @@ mod tests {
     #[test]
     fn rejects_local_and_odd_urls() {
         for u in [
-            "file:///etc/passwd", "http://127.0.0.1/a.mp4", "http://[::1]/a", "http://192.168.1.1/a", "http://localhost/a",
-            "http://169.254.169.254/x", "http://[::ffff:10.0.0.1]/a", "https://u:p@archive.org/a", "http://2130706433/a",
+            "file:///etc/passwd",
+            "http://127.0.0.1/a.mp4",
+            "http://[::1]/a",
+            "http://192.168.1.1/a",
+            "http://localhost/a",
+            "http://169.254.169.254/x",
+            "http://[::ffff:10.0.0.1]/a",
+            "https://u:p@archive.org/a",
+            "http://[64:ff9b::7f00:1]/a",
+            "http://[2002:c0a8:101::]/a",
+            "http://198.18.0.1/a",
+            "http://2130706433/a",
         ] {
             assert!(check_fetch(&Url::parse(u).unwrap(), false).is_err(), "{u}");
         }

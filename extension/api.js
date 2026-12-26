@@ -18,6 +18,7 @@ export async function api(path, body) {
   return d;
 }
 export async function dashboard(go) {
-  const { base, token } = await config();
-  return chrome.tabs.create({ url: `${base}/#token=${encodeURIComponent(token)}&go=${encodeURIComponent(go)}` });
+  const { base } = await config();
+  const { code } = await api("/code", {});
+  return chrome.tabs.create({ url: `${base}/#code=${code}&go=${encodeURIComponent(go)}` });
 }

@@ -20,10 +20,14 @@ const link = (u, text) => web(u) && h("a", { href: u, target: "_blank", rel: "no
 
 // --- connection ---
 const start = new URLSearchParams(location.hash.slice(1));
-if (start.has("token")) {
-  localStorage.token = start.get("token");
+// Opens the dashboard with a single-use code, so the token never appears in a URL.
+async function signIn() {
+  if (!start.has("code")) return;
   history.replaceState(null, "", "#" + (start.get("go") || "home"));
+  try { localStorage.token = (await api("/login", { code: start.get("code") })).token; }
+  catch { /* an already connected dashboard keeps working; others ask for the token */ }
 }
+const decode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
 async function api(path, body, method) {
   let r;
   try {
@@ -102,7 +106,7 @@ function jobCard(j, reload) {
     ? [size(j.downloaded), v && `${v.width}×${v.height} ${v.codec}`, v?.hdr && "HDR", audio.length > 1 ? "Dual audio: " + audio.join(", ") : audio[0]]
     : [size(j.downloaded) + (j.total ? " of " + size(j.total) : ""), j.speed > 0 && size(j.speed) + "/s", j.eta != null && time(j.eta) + " left"];
   return h("div.card", {},
-    h("div.row", {}, h("h3.grow", {}, j.title || decodeURIComponent(j.url.split("/").pop().split("?")[0]), j.year ? ` (${j.year})` : "", j.episode ? ` S${j.season ?? 1}E${j.episode}` : ""),
+    h("div.row", {}, h("h3.grow", {}, j.title || decode(j.url.split("/").pop().split("?")[0]), j.year ? ` (${j.year})` : "", j.episode ? ` S${j.season ?? 1}E${j.episode}` : ""),
       h("span.small." + ({ failed: "bad", done: "good" }[j.status] || "dim"), {}, label)),
     ["running", "paused"].includes(j.status) && h("progress", { max: 100, "aria-label": "Progress", ...(j.total ? { value: pct } : {}) }),
     h("p.small.dim", {}, facts.filter(Boolean).join(" · ")),
@@ -354,7 +358,7 @@ async function badge() {
 }
 let turn = 0;
 async function render() {
-  const [name, ...args] = location.hash.slice(1).split("/").map(decodeURIComponent);
+  const [name, ...args] = location.hash.slice(1).split("/").map(decode);
   const page = Object.hasOwn(pages, name) ? name : "home", mine = ++turn;
   watch = null;
   if (dialog.open) dialog.close();
@@ -380,4 +384,5 @@ setInterval(async () => {
 }, 1000);
 setInterval(() => !document.hidden && badge(), 5000);
 addEventListener("hashchange", () => { render(); main.focus(); });
+await signIn();
 render();

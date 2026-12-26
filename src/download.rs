@@ -6,7 +6,7 @@ use crate::media::{self, MediaInfo};
 use crate::{now, policy, subs};
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{future::try_join_all, StreamExt};
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
+use reqwest::header::{ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE};
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -547,11 +547,7 @@ impl Manager {
         let url = self.check_source(&job.req.url, job.req.page_url.as_deref())?;
         let tmp = self.tmp(id);
         std::fs::create_dir_all(&tmp).context("The download folder cannot be written to")?;
-        let (file, ext, name) = if is_playlist(&url) {
-            self.fetch_hls(&job, &url, &tmp, live).await?
-        } else {
-            self.fetch_file(&job, &url, &tmp, live).await?
-        };
+        let (file, ext, name) = if is_playlist(&url) { self.fetch_hls(&job, &url, &tmp, live).await? } else { self.fetch_file(&job, &url, &tmp, live).await? };
 
         *lock(&live.stage) = "Finishing";
         let mut head = vec![0u8; 512];
@@ -716,11 +712,7 @@ impl Manager {
     async fn piece(&self, url: &Url, info: &Remote, path: &Path, start: u64, size: u64, done: &AtomicU64, live: &Live) -> Result<()> {
         let have = done.load(Relaxed);
         let from = start + have;
-        let mut rq = self
-            .client
-            .get(url.clone())
-            .header(RANGE, format!("bytes={from}-{}", start + size - 1))
-            .header(ACCEPT_ENCODING, "identity");
+        let mut rq = self.client.get(url.clone()).header(RANGE, format!("bytes={from}-{}", start + size - 1)).header(ACCEPT_ENCODING, "identity");
         if let Some(v) = &info.validator {
             rq = rq.header(IF_RANGE, v);
         }
@@ -845,7 +837,7 @@ impl Manager {
                     live.downloaded.fetch_add(meta.len(), Relaxed);
                     return Ok::<_, anyhow::Error>(());
                 }
-                let data = self.retry(|| self.text(&u, 256 << 20)).await?;
+                let data = self.retry(|| self.text(&u, 64 << 20)).await?;
                 self.limiter.take(data.len(), self.settings().rate_limit_kib * 1024).await;
                 let part = path.with_extension("part");
                 tokio::task::block_in_place(|| std::fs::write(&part, &data).and_then(|_| std::fs::rename(&part, &path)))
@@ -874,6 +866,37 @@ impl Manager {
         Ok(joined)
     }
 
+    /// Lets ffprobe read a remote file through this process, so that every request it
+    /// causes, redirects included, goes through the source policy.
+    async fn probe_remote(&self, url: Url) -> Result<MediaInfo> {
+        use axum::{extract::Request, response::IntoResponse, routing::get, Router};
+        let mut b = [0u8; 16];
+        getrandom::fill(&mut b).map_err(|e| anyhow!("no secure randomness: {e}"))?;
+        let path: String = std::iter::once("/".to_owned()).chain(b.iter().map(|x| format!("{x:02x}"))).collect();
+        let client = self.client.clone();
+        let relay = get(move |req: Request| async move {
+            let mut out = client.get(url).header(ACCEPT_ENCODING, "identity");
+            if let Some(r) = req.headers().get(RANGE) {
+                out = out.header(RANGE, r);
+            }
+            let Ok(r) = out.send().await else { return StatusCode::BAD_GATEWAY.into_response() };
+            let mut head = axum::http::HeaderMap::new();
+            for h in [CONTENT_RANGE, CONTENT_TYPE, CONTENT_LENGTH, ACCEPT_RANGES] {
+                if let Some(v) = r.headers().get(&h) {
+                    head.insert(h, v.clone());
+                }
+            }
+            (r.status(), head, axum::body::Body::from_stream(r.bytes_stream())).into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let input = format!("http://{}{path}", listener.local_addr()?);
+        let app = Router::new().route(&path, relay);
+        tokio::select! {
+            r = media::probe(&input) => r,
+            _ = async { axum::serve(listener, app).await } => bail!("The file details could not be read"),
+        }
+    }
+
     /// Reports the real versions, tracks and size behind a link.
     pub async fn inspect(&self, raw: &str, page: Option<&str>) -> Result<serde_json::Value> {
         let url = self.check_source(raw, page)?;
@@ -882,11 +905,15 @@ impl Manager {
                 Playlist::Media(m) => serde_json::json!({"kind": "stream", "duration": m.duration, "variants": [], "audio": []}),
                 Playlist::Master(m) => {
                     let duration = self.media_playlist(&m.variants[0].url).await?.duration;
-                    let variants: Vec<_> = m.variants.iter().map(|v| {
-                        let mut j = serde_json::json!(v);
-                        j["estimated_size"] = ((v.bandwidth as f64 / 8.0 * duration) as u64).into();
-                        j
-                    }).collect();
+                    let variants: Vec<_> = m
+                        .variants
+                        .iter()
+                        .map(|v| {
+                            let mut j = serde_json::json!(v);
+                            j["estimated_size"] = ((v.bandwidth as f64 / 8.0 * duration) as u64).into();
+                            j
+                        })
+                        .collect();
                     serde_json::json!({"kind": "stream", "duration": duration, "variants": variants, "audio": m.audio})
                 }
             });
@@ -895,8 +922,7 @@ impl Manager {
         if r.ext.is_none() {
             bail!("This link is not a supported video or audio file");
         }
-        // The redirect target has been through the same address checks.
-        let probed = media::probe(r.final_url.as_str()).await;
+        let probed = self.probe_remote(r.final_url).await;
         Ok(serde_json::json!({
             "kind": "file",
             "name": r.name,

@@ -5,9 +5,24 @@ use super::*;
 use reqwest::RequestBuilder;
 
 pub const GENRES: &[(&str, u32)] = &[
-    ("action", 28), ("adventure", 12), ("animation", 16), ("comedy", 35), ("crime", 80), ("documentary", 99), ("drama", 18),
-    ("family", 10751), ("fantasy", 14), ("history", 36), ("horror", 27), ("music", 10402), ("mystery", 9648), ("romance", 10749),
-    ("science fiction", 878), ("thriller", 53), ("war", 10752), ("western", 37),
+    ("action", 28),
+    ("adventure", 12),
+    ("animation", 16),
+    ("comedy", 35),
+    ("crime", 80),
+    ("documentary", 99),
+    ("drama", 18),
+    ("family", 10751),
+    ("fantasy", 14),
+    ("history", 36),
+    ("horror", 27),
+    ("music", 10402),
+    ("mystery", 9648),
+    ("romance", 10749),
+    ("science fiction", 878),
+    ("thriller", 53),
+    ("war", 10752),
+    ("western", 37),
 ];
 
 pub struct Tmdb<'a> {
@@ -19,7 +34,11 @@ impl Tmdb<'_> {
     fn req(&self, path: &str) -> RequestBuilder {
         let r = self.cx.client.get(format!("{}{path}", self.cx.bases.tmdb));
         // Long keys are v4 bearer tokens, short ones v3 keys.
-        if self.key.len() > 40 { r.bearer_auth(self.key) } else { r.query(&[("api_key", self.key)]) }
+        if self.key.len() > 40 {
+            r.bearer_auth(self.key)
+        } else {
+            r.query(&[("api_key", self.key)])
+        }
     }
 
     pub async fn list(&self, path: &str, params: &[(&str, String)]) -> Result<Vec<Item>> {

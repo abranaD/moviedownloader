@@ -1,5 +1,7 @@
 # CineVault
 
+[![CI](https://github.com/abranaD/moviedownloader/actions/workflows/ci.yml/badge.svg)](https://github.com/abranaD/moviedownloader/actions/workflows/ci.yml)
+
 A download manager and movie finder in two parts:
 
 - **Desktop app** (Rust): downloads, library, subtitles, movie search and recommendations. The dashboard opens in your browser.
@@ -48,31 +50,8 @@ It does not download from sites known for distributing films without permission 
 
 The assistant is rule-based, not an AI model. It turns questions such as "best mystery movies after 2020" into catalog searches, so it can't make up titles or links. Catalogs don't report quality or audio languages for each streaming service, so those cells say "Not reported".
 
-## Development
+## Documentation
 
-```bash
-cargo test
-```
-
-Tests need FFmpeg and use a local mock server. To work on the dashboard with sample data, run this and open `http://127.0.0.1:7979/#token=secret`:
-
-```bash
-cargo test --test engine demo -- --ignored
-```
-
-| Path | Contents |
-| --- | --- |
-| `src/download.rs` | Queue, transfers, resume, post-processing |
-| `src/hls.rs` | Stream playlists |
-| `src/policy.rs` | Which addresses may be fetched |
-| `src/media.rs`, `src/subs.rs` | FFmpeg, file names, subtitles |
-| `src/providers/` | One adapter per catalog |
-| `src/recommend.rs` | Recommendations and the assistant |
-| `src/api.rs`, `ui/` | Local API and dashboard |
-| `extension/` | Browser extension |
-
-To add a catalog, write a module in `src/providers/` that returns `Item` and `Detail`, and call it from `search` and `title` in `src/api.rs`.
-
-## Security
-
-The app listens only on your own computer and requires the access token for every request. API keys are stored unencrypted in the app's database; on Linux and macOS only your account can read that file. The extension reads a page only when you open it, or on sites where you turn on the download button.
+- [User guide](docs/guide.md): installing, downloading, subtitles, troubleshooting
+- [Development](docs/development.md): code layout, tests, CI and releases
+- [Security](docs/security.md): audit results and known limits

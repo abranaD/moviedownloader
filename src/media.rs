@@ -16,7 +16,7 @@ pub const SUB_EXT: &[&str] = &["srt", "vtt", "ass", "ssa"];
 
 /// Demuxers ffprobe/ffmpeg may use. Playlist formats are excluded because they
 /// could make ffmpeg open other URLs or local files.
-const FORMATS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,ogg,flv,mp3,flac,wav,aac";
+const FORMATS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,ogg,flv,mp3,flac,wav,aac,ac3,eac3";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Release {
@@ -91,11 +91,7 @@ pub fn library_path(root: &Path, r: &Release, ext: &str) -> PathBuf {
     let quality = r.height.map(|h| format!(" [{h}p]")).unwrap_or_default();
     if let Some(ep) = r.episode {
         let season = r.season.unwrap_or(1);
-        return root
-            .join("TV Shows")
-            .join(&title)
-            .join(format!("Season {season:02}"))
-            .join(format!("{title} S{season:02}E{ep:02}{quality}.{ext}"));
+        return root.join("TV Shows").join(&title).join(format!("Season {season:02}")).join(format!("{title} S{season:02}E{ep:02}{quality}.{ext}"));
     }
     let base = match r.year {
         Some(y) => format!("{title} ({y})"),
@@ -167,23 +163,25 @@ impl MediaInfo {
 
 pub fn has_ffmpeg() -> bool {
     static OK: LazyLock<bool> = LazyLock::new(|| {
-        ["ffmpeg", "ffprobe"].iter().all(|b| {
-            std::process::Command::new(b).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
-        })
+        ["ffmpeg", "ffprobe"]
+            .iter()
+            .all(|b| std::process::Command::new(b).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))
     });
     *OK
 }
 
-/// Inspects a local path, or a URL that has already passed the source policy.
+/// Inspects a local path, or a loopback relay URL from `Manager::inspect`. Never pass
+/// a remote URL: ffprobe follows redirects without applying the source policy.
 pub async fn probe(input: &str) -> Result<MediaInfo> {
     if !has_ffmpeg() {
         bail!("FFmpeg is not installed");
     }
-    let remote = input.starts_with("http://") || input.starts_with("https://");
+    let relay = input.starts_with("http://127.0.0.1:");
     let out = Command::new("ffprobe")
         .args(["-v", "error", "-format_whitelist", FORMATS, "-protocol_whitelist"])
-        .arg(if remote { "http,https,tcp,tls" } else { "file" })
+        .arg(if relay { "http,tcp" } else { "file" })
         .args(["-show_format", "-show_streams", "-of", "json", "-i", input])
+        .env_remove("http_proxy")
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
@@ -256,9 +254,25 @@ fn p(path: &Path) -> String {
 /// ISO 639-1 and 639-2 spellings of a language compare equal.
 pub fn same_lang(a: &str, b: &str) -> bool {
     const PAIRS: &[(&str, &[&str])] = &[
-        ("en", &["eng"]), ("hi", &["hin"]), ("ne", &["nep"]), ("es", &["spa"]), ("fr", &["fra", "fre"]), ("de", &["deu", "ger"]),
-        ("it", &["ita"]), ("ja", &["jpn"]), ("ko", &["kor"]), ("zh", &["zho", "chi"]), ("pt", &["por"]), ("ru", &["rus"]),
-        ("ar", &["ara"]), ("ta", &["tam"]), ("te", &["tel"]), ("bn", &["ben"]), ("ur", &["urd"]), ("mr", &["mar"]), ("ml", &["mal"]),
+        ("en", &["eng"]),
+        ("hi", &["hin"]),
+        ("ne", &["nep"]),
+        ("es", &["spa"]),
+        ("fr", &["fra", "fre"]),
+        ("de", &["deu", "ger"]),
+        ("it", &["ita"]),
+        ("ja", &["jpn"]),
+        ("ko", &["kor"]),
+        ("zh", &["zho", "chi"]),
+        ("pt", &["por"]),
+        ("ru", &["rus"]),
+        ("ar", &["ara"]),
+        ("ta", &["tam"]),
+        ("te", &["tel"]),
+        ("bn", &["ben"]),
+        ("ur", &["urd"]),
+        ("mr", &["mar"]),
+        ("ml", &["mal"]),
     ];
     let norm = |s: &str| {
         let s = s.to_ascii_lowercase();
@@ -271,11 +285,8 @@ pub fn same_lang(a: &str, b: &str) -> bool {
 /// Copies `src` to `dst` keeping only the chosen audio languages. No re-encoding.
 pub async fn keep_audio(src: &Path, dst: &Path, info: &MediaInfo, langs: &[String]) -> Result<()> {
     let mut args = vec!["-format_whitelist".into(), FORMATS.into(), "-i".into(), p(src), "-map".into(), "0:v?".into(), "-map".into(), "0:s?".into()];
-    let keep: Vec<_> = info
-        .tracks
-        .iter()
-        .filter(|t| t.kind == "audio" && t.language.as_deref().is_some_and(|l| langs.iter().any(|w| same_lang(l, w))))
-        .collect();
+    let keep: Vec<_> =
+        info.tracks.iter().filter(|t| t.kind == "audio" && t.language.as_deref().is_some_and(|l| langs.iter().any(|w| same_lang(l, w)))).collect();
     if keep.is_empty() {
         bail!("None of the chosen audio languages are in this file");
     }
@@ -288,9 +299,11 @@ pub async fn keep_audio(src: &Path, dst: &Path, info: &MediaInfo, langs: &[Strin
 
 /// Joins one video input and any number of separate audio inputs into a file.
 pub async fn mux(video: &Path, audios: &[(PathBuf, Option<String>)], dst: &Path) -> Result<()> {
-    let mut args: Vec<String> = vec!["-i".into(), p(video)];
+    // The segments came from the network, so playlist-like formats must not be recognized.
+    let input = |f: &Path| ["-format_whitelist".into(), FORMATS.into(), "-i".into(), p(f)];
+    let mut args: Vec<String> = input(video).into();
     for (a, _) in audios {
-        args.extend(["-i".into(), p(a)]);
+        args.extend(input(a));
     }
     if audios.is_empty() {
         args.extend(["-map".into(), "0:v?".into(), "-map".into(), "0:a?".into()]);
@@ -309,7 +322,8 @@ pub async fn mux(video: &Path, audios: &[(PathBuf, Option<String>)], dst: &Path)
 
 /// Saves an embedded text subtitle track as SRT.
 pub async fn extract_subtitle(src: &Path, index: u32, dst: &Path) -> Result<()> {
-    ffmpeg(vec!["-i".into(), p(src), "-map".into(), format!("0:{index}"), "-c:s".into(), "srt".into(), p(dst)]).await
+    ffmpeg(vec!["-format_whitelist".into(), FORMATS.into(), "-i".into(), p(src), "-map".into(), format!("0:{index}"), "-c:s".into(), "srt".into(), p(dst)])
+        .await
 }
 
 #[cfg(test)]

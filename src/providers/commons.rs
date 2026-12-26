@@ -21,8 +21,12 @@ pub async fn detail(cx: &Ctx<'_>, id: &str) -> Result<Detail> {
 
 async fn query(cx: &Ctx<'_>, extra: &[(&str, &str)]) -> Result<Value> {
     let r = cx.client.get(format!("{}/w/api.php", cx.bases.commons)).query(&[
-        ("action", "query"), ("format", "json"), ("formatversion", "2"), ("prop", "videoinfo"),
-        ("viprop", "url|size|mime|sha1|extmetadata|derivatives"), ("viurlwidth", "400"),
+        ("action", "query"),
+        ("format", "json"),
+        ("formatversion", "2"),
+        ("prop", "videoinfo"),
+        ("viprop", "url|size|mime|sha1|extmetadata|derivatives"),
+        ("viurlwidth", "400"),
     ]);
     get_json("Wikimedia Commons", r.query(extra)).await
 }
