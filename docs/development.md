@@ -46,7 +46,7 @@ cargo test --test engine demo -- --ignored
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every push, and every Monday for new security advisories.
+`.github/workflows/ci.yml` runs on every push to a `main` or `claude/` branch, on pull requests, and every Monday for new security advisories.
 
 | Job | Checks |
 | --- | --- |
